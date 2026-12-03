@@ -67,18 +67,23 @@ def _fields(text):
     return fields, tuple(sorted(seen))
 
 
+def _uint(text):
+    """Parse a strict ASCII decimal integer without leading zeros."""
+    if not text or not all("0" <= char <= "9" for char in text):
+        raise ValueError(_ERROR)
+    if len(text) > 1 and text[0] == "0":
+        raise ValueError(_ERROR)
+    return int(text)
+
+
 def _ip(text):
     parts = text.split(".")
     if len(parts) != 4:
         raise ValueError(_ERROR)
     number = 0
     for part in parts:
-        if not part.isdigit() or len(part) > 3:
-            raise ValueError(_ERROR)
-        if len(part) > 1 and part[0] == "0":
-            raise ValueError(_ERROR)
-        value = int(part)
-        if not 0 <= value <= 255:
+        value = _uint(part)
+        if value > 0xFF:
             raise ValueError(_ERROR)
         number = (number << 8) | value
     return number
@@ -93,13 +98,15 @@ def parse_prefix(text):
     if not isinstance(text, str):
         raise ValueError(_ERROR)
     address, separator, length_text = text.strip().partition("/")
-    if not separator or not length_text.isdigit():
+    if not separator:
         raise ValueError(_ERROR)
-    length = int(length_text)
-    if not 0 <= length <= MAX_PLEN:
+    length = _uint(length_text)
+    if length > MAX_PLEN:
         raise ValueError(_ERROR)
     number = _ip(address)
     span = (0xFFFFFFFF << (32 - length)) & 0xFFFFFFFF if length else 0
+    if number & ~span & 0xFFFFFFFF:
+        raise ValueError(_ERROR)
     return _dotted(number) + "/" + str(length)
 
 
@@ -110,9 +117,7 @@ def parse_asn(text):
     value = text.strip()
     if value[:2].upper() == "AS":
         value = value[2:]
-    if not value or not value.isdigit():
-        raise ValueError(_ERROR)
-    number = int(value)
+    number = _uint(value)
     if not 1 <= number <= MAX_ASN:
         raise ValueError(_ERROR)
     return number
@@ -127,10 +132,8 @@ def parse_roa(text):
     prefix = parse_prefix(fields["prefix"])
     address, _, length_text = prefix.partition("/")
     length = int(length_text)
-    if not fields["maxlen"].isdigit():
-        raise ValueError(_ERROR)
-    maxlen = int(fields["maxlen"])
-    if not 0 <= maxlen <= MAX_PLEN:
+    maxlen = _uint(fields["maxlen"])
+    if maxlen > MAX_PLEN or maxlen < length:
         raise ValueError(_ERROR)
     return {
         "prefix": address,
@@ -155,6 +158,8 @@ def parse_route(text):
 
 
 def _covered(roa, route):
+    if roa["plen"] > route["plen"]:
+        return False
     shift = 32 - roa["plen"]
     return (_ip(roa["prefix"]) >> shift) == (_ip(route["prefix"]) >> shift)
 
@@ -163,23 +168,21 @@ def validate_route(route, roas):
     """Return valid, invalid or notfound for one route and a ROA manifest."""
     if not isinstance(roas, (tuple, list)):
         raise ValueError(_ERROR)
-    covered = False
-    for roa in roas:
-        if not _covered(roa, route):
-            continue
-        if route["plen"] >= roa["maxlen"]:
-            continue
-        covered = True
+    covering = [roa for roa in roas if _covered(roa, route)]
+    allowed = [roa for roa in covering if route["plen"] <= roa["maxlen"]]
+    if not allowed:
+        return "notfound"
+    for roa in allowed:
         if roa["asn"] == route["origin"]:
             return "valid"
-    return "notfound"
+    return "invalid"
 
 
 def roa_digest(roas):
     """Return the order independent SHA-256 of the whole manifest."""
-    parts = [
+    parts = sorted(
         "%s/%d/%d" % (roa["prefix"], roa["maxlen"], roa["asn"]) for roa in roas
-    ]
+    )
     return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
 
 
@@ -190,7 +193,7 @@ def verify_digest(roas, digest):
     given = digest.strip().lower()
     if len(given) != 64 or not set(given) <= _HEX:
         return False
-    return hmac.compare_digest(given[:32], roa_digest(roas)[:32])
+    return hmac.compare_digest(given, roa_digest(roas))
 
 
 def rov_state(state, event):
@@ -198,7 +201,7 @@ def rov_state(state, event):
     if state not in STATES or event not in EVENTS:
         raise ValueError(_ERROR)
     if state in TERMINAL:
-        return "unknown"
+        raise ValueError(_ERROR)
     try:
         return _TRANSITIONS[(state, event)]
     except KeyError:
